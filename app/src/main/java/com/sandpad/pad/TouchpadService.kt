@@ -13,6 +13,7 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ViewGroup
@@ -35,8 +36,6 @@ class TouchpadService : AccessibilityService(), PadView.Host {
     private lateinit var launcher: LauncherPanel
     private var cx = 0f
     private var cy = 0f
-    private var sCx = 0f
-    private var sCy = 0f
     private var padX = 0
     private var padY = 0
     private var ox = 0
@@ -46,6 +45,10 @@ class TouchpadService : AccessibilityService(), PadView.Host {
     private var sw = 0
     private var sh = 0
     private var dragOn = false
+    private val trail = ArrayList<Triple<Float, Float, Long>>()
+    private val main = Handler(Looper.getMainLooper())
+    private var passHolds = 0
+    private var splitHold = false
     private var minimized = false
     private var menuOn = false
     private var attached = false
@@ -169,6 +172,7 @@ class TouchpadService : AccessibilityService(), PadView.Host {
         }
         wm.addView(pad, padLp)
         attached = true
+        ShizukuInput.start()
         prefs.registerOnSharedPreferenceChangeListener(prefListener)
     }
 
@@ -188,19 +192,32 @@ class TouchpadService : AccessibilityService(), PadView.Host {
     override fun offY() = mOffY
     override fun isDragOn() = dragOn
     override fun toggleDrag() { dragOn = !dragOn; pad.invalidate() }
-    override fun beginPad() { sCx = cx; sCy = cy }
+    override fun beginPad() {
+        trail.clear()
+        trail.add(Triple(cx, cy, SystemClock.uptimeMillis()))
+    }
 
     override fun moveCursor(dx: Float, dy: Float) {
         cx = (cx + dx).coerceIn(0f, sw - 1f)
         cy = (cy + dy).coerceIn(0f, sh - 1f)
         cursorView.setPos(cx, cy)
+        if (dragOn && trail.size < 2000) trail.add(Triple(cx, cy, SystemClock.uptimeMillis()))
     }
 
     override fun tap(long: Boolean) { gesture(cx, cy, cx, cy, if (long) 700 else 40) }
 
     override fun padRelease(dt: Long) {
         if (dragOn) {
-            gesture(sCx, sCy, cx, cy, dt.coerceIn(200L, 1500L))
+            // Replays the exact path and timing of your finger (pauses included)
+            trail.add(Triple(cx, cy, SystemClock.uptimeMillis()))
+            val t0 = trail[0].third
+            val total = (trail.last().third - t0).coerceAtLeast(1L)
+            val k = total.coerceIn(200L, 8000L).toFloat() / total
+            play(
+                FloatArray(trail.size) { trail[it].first },
+                FloatArray(trail.size) { trail[it].second },
+                LongArray(trail.size) { ((trail[it].third - t0) * k).toLong() }
+            )
             dragOn = false; pad.invalidate()
         }
     }
@@ -316,10 +333,18 @@ class TouchpadService : AccessibilityService(), PadView.Host {
     }
 
     private fun padTouchable(on: Boolean) {
-        if (!attached || minimized) return
+        splitHold = !on
+        applyTouchable()
+    }
+
+    private fun applyTouchable() {
+        if (!attached) return
+        val on = !splitHold && passHolds == 0
         val f = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        padLp.flags = if (on) padLp.flags and f.inv() else padLp.flags or f
-        wm.updateViewLayout(pad, padLp)
+        for ((view, p) in listOf(pad to padLp, bubble to bubbleLp)) {
+            p.flags = if (on) p.flags and f.inv() else p.flags or f
+            if (view.isAttachedToWindow) wm.updateViewLayout(view, p)
+        }
     }
 
     /**
@@ -365,11 +390,40 @@ class TouchpadService : AccessibilityService(), PadView.Host {
     }
 
     private fun gesture(x1: Float, y1: Float, x2: Float, y2: Float, dur: Long) {
+        play(floatArrayOf(x1, x2), floatArrayOf(y1, y2), longArrayOf(0, dur))
+    }
+
+    /** True if the point is covered by our own pad or bubble. */
+    private fun underPad(x: Float, y: Float): Boolean {
+        val p = if (minimized) bubbleLp else padLp
+        val v = if (minimized) bubble else pad
+        val at = IntArray(2)
+        v.getLocationOnScreen(at)
+        return x >= at[0] && x < at[0] + p.width && y >= at[1] && y < at[1] + p.height
+    }
+
+    /** Sends a touch along the path. The pad lets it through if it is in the way. */
+    private fun play(xs: FloatArray, ys: FloatArray, times: LongArray) {
+        // Check along each segment too, so a swipe that only crosses the pad is detected
+        val blocked = xs.indices.any { i ->
+            val j = maxOf(0, i - 1)
+            (0..20).any { underPad(xs[j] + (xs[i] - xs[j]) * it / 20f, ys[j] + (ys[i] - ys[j]) * it / 20f) }
+        }
+        if (blocked) { passHolds++; applyTouchable() }
+        main.postDelayed({
+            if (!ShizukuInput.gesture(xs, ys, times)) accessibilityGesture(xs, ys, times.last())
+            if (blocked) main.postDelayed({ passHolds--; applyTouchable() }, times.last() + 200)
+        }, if (blocked) 80L else 0L)
+    }
+
+    /** Fallback when Shizuku is not available. */
+    private fun accessibilityGesture(xs: FloatArray, ys: FloatArray, dur: Long) {
         val p = Path()
-        p.moveTo(x1, y1)
-        if (x1 != x2 || y1 != y2) p.lineTo(x2, y2)
+        p.moveTo(xs[0], ys[0])
+        for (i in 1 until xs.size) if (xs[i] != xs[i - 1] || ys[i] != ys[i - 1]) p.lineTo(xs[i], ys[i])
         dispatchGesture(
-            GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, dur)).build(),
+            GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(p, 0, dur.coerceAtLeast(1L))).build(),
             null, null
         )
     }
@@ -385,6 +439,8 @@ class TouchpadService : AccessibilityService(), PadView.Host {
 
     override fun onDestroy() {
         prefs.unregisterOnSharedPreferenceChangeListener(prefListener)
+        main.removeCallbacksAndMessages(null)
+        ShizukuInput.stop()
         if (::launcher.isInitialized) launcher.hide()
         try { wm.removeView(cursorView) } catch (_: Exception) {}
         try { wm.removeView(pad) } catch (_: Exception) {}

@@ -84,6 +84,14 @@ class MainActivity : Activity() {
             background = GradientDrawable().apply { cornerRadius = dp(16).toFloat(); setColor(Color.BLACK) }
             setOnClickListener { startActivity(Intent(this@MainActivity, AppsActivity::class.java)) }
         })
+        root.addView(Button(this).apply {
+            text = "Activar Shizuku"; setTextColor(Color.WHITE)
+            background = GradientDrawable().apply { cornerRadius = dp(16).toFloat(); setColor(rust) }
+            setOnClickListener {
+                val msg = ShizukuInput.requestPermission()
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+            }
+        })
         slider("Cursor speed", "speed", 5, 40, 12)
         slider("Pad size (dp)", "size", 160, 300, 230)
         slider("Pad opacity %", "alpha", 30, 100, 95)

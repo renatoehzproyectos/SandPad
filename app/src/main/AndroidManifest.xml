@@ -23,6 +23,13 @@
         <activity android:name=".EditorActivity" android:exported="false" />
         <activity android:name=".AppsActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
         <activity android:name=".SplitActivity" android:exported="false" android:resizeableActivity="true" />
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
         <service
             android:name=".TouchpadService"
             android:exported="true"
